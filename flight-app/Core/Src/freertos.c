@@ -59,6 +59,13 @@ typedef struct
 } AttitudeTaskDebug;
 #endif
 
+typedef enum
+{
+  RTOS_FAULT_ASSERT = 1,
+  RTOS_FAULT_STACK_OVERFLOW,
+  RTOS_FAULT_ALLOCATION,
+} RtosFaultReason;
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -93,6 +100,15 @@ static const osThreadAttr_t attitude_task_attributes = {
 /* Written by the estimator task and inspected over SWD during HIL tests. */
 static volatile AttitudeTaskDebug attitude_debug;
 #endif
+
+/* The debugger can inspect this record after a fatal RTOS fault. */
+static volatile struct
+{
+  RtosFaultReason reason;
+  const char *file;
+  uint32_t line;
+  TaskHandle_t task;
+} rtos_fault;
 
 /* USER CODE END Variables */
 /* Definitions for defaultTask */
@@ -146,6 +162,10 @@ void MX_FREERTOS_Init(void) {
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
+  if (defaultTaskHandle == NULL)
+  {
+    Error_Handler();
+  }
   if (osThreadNew(HilLink_Task, NULL, &hil_link_attributes) == NULL)
   {
     Error_Handler();
@@ -185,7 +205,50 @@ void StartDefaultTask(void *argument)
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+static void report_rtos_fault(RtosFaultReason reason, const char *file,
+                              uint32_t line, TaskHandle_t task)
+{
+  __disable_irq();
+  rtos_fault.file = file;
+  rtos_fault.line = line;
+  rtos_fault.task = task;
+  rtos_fault.reason = reason;
+  Error_Handler();
+}
+
+void App_RtosAssert(const char *file, uint32_t line)
+{
+  report_rtos_fault(RTOS_FAULT_ASSERT, file, line, NULL);
+}
+
+void vApplicationStackOverflowHook(TaskHandle_t task, char *name)
+{
+  (void)name;
+  report_rtos_fault(RTOS_FAULT_STACK_OVERFLOW, NULL, 0U, task);
+}
+
+void vApplicationMallocFailedHook(void)
+{
+  report_rtos_fault(RTOS_FAULT_ALLOCATION, NULL, 0U, NULL);
+}
+
 #if !HIL_LINK_LOOPBACK
+#if HIL_LINK_BENCH_TELEMETRY
+static void publish_bench_attitude(bool fresh)
+{
+  HilBenchAttitude attitude = {
+    .source_sample_time_us = attitude_debug.source_sample_time_us,
+    .source_sample_seq = attitude_debug.source_sample_seq,
+    .fresh = fresh,
+  };
+  for (size_t i = 0U; i < 4U; ++i)
+  {
+    attitude.q_body_to_ned[i] = attitude_debug.q_body_to_ned[i];
+  }
+  HilLink_PublishBenchAttitude(&attitude);
+}
+#endif
+
 static void AttitudeTask(void *argument)
 {
   (void)argument;
@@ -220,6 +283,9 @@ static void AttitudeTask(void *argument)
              now - last_usable_tick >= pdMS_TO_TICKS(ATTITUDE_STALE_MS))
     {
       attitude_debug.status = ATTITUDE_STALE;
+#if HIL_LINK_BENCH_TELEMETRY
+      publish_bench_attitude(false);
+#endif
     }
 
     /* A sample can remain in the latest-sample slot across polls, including
@@ -264,6 +330,9 @@ static void AttitudeTask(void *argument)
       if (result != ATTITUDE_ESTIMATOR_PRIMED && attitude_debug.status == ATTITUDE_TRACKING_RELATIVE)
       {
         attitude_debug.status = ATTITUDE_STALE;
+#if HIL_LINK_BENCH_TELEMETRY
+        publish_bench_attitude(false);
+#endif
       }
     }
 
@@ -300,6 +369,9 @@ static void AttitudeTask(void *argument)
     last_usable_tick = now;
     have_usable_sample = true;
     attitude_debug.status = ATTITUDE_TRACKING_RELATIVE;
+#if HIL_LINK_BENCH_TELEMETRY
+    publish_bench_attitude(true);
+#endif
   }
 }
 #endif

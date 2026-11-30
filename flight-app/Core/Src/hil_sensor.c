@@ -1,4 +1,5 @@
 #include "hil_sensor.h"
+#include "hil_crc32.h"
 
 #include <float.h>
 #include <string.h>
@@ -25,21 +26,6 @@ static float read_float_le(const uint8_t *bytes)
   float value;
   memcpy(&value, &bits, sizeof(value));
   return value;
-}
-
-static uint32_t crc32(const uint8_t *bytes, size_t length)
-{
-  uint32_t crc = UINT32_MAX;
-  for (size_t index = 0U; index < length; ++index)
-  {
-    crc ^= bytes[index];
-    for (unsigned int bit = 0U; bit < 8U; ++bit)
-    {
-      uint32_t mask = 0U - (crc & 1U);
-      crc = (crc >> 1U) ^ (UINT32_C(0xEDB88320) & mask);
-    }
-  }
-  return crc ^ UINT32_MAX;
 }
 
 static bool decode_cobs(const uint8_t *encoded, uint8_t *decoded)
@@ -78,7 +64,7 @@ static bool decode_frame(const uint8_t *encoded, HilSensorSample *sample)
   if (!decode_cobs(encoded, decoded) ||
       decoded[0] != SENSOR_VERSION || decoded[1] != SENSOR_MESSAGE_TYPE ||
       decoded[2] != SENSOR_PAYLOAD_SIZE || decoded[3] != 0U ||
-      crc32(decoded, SENSOR_CRC_OFFSET) != read_u32_le(&decoded[SENSOR_CRC_OFFSET]))
+      Hil_Crc32(decoded, SENSOR_CRC_OFFSET) != read_u32_le(&decoded[SENSOR_CRC_OFFSET]))
   {
     return false;
   }

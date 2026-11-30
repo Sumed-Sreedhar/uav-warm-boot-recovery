@@ -95,7 +95,7 @@ The proposed control return frame carries the source sensor sequence, estimated 
 2. `AttitudeEstimator_Init()` takes that quaternion or another caller-supplied starting attitude, a fixed gyro bias in rad/s, and a maximum sample gap in microseconds.
 3. `AttitudeEstimator_Update()` uses the first sample to store the timestamp and corrected rate. For each subsequent sample, it forms a delta quaternion from the previous sample's bias-corrected rate and the elapsed time, right-multiplies the current attitude, and normalizes the result. Duplicate and backward timestamps leave the state unchanged. A gap above the configured limit preserves the last attitude and requires reinitialization.
 
-The `attitude` task owns the estimator in the default HIL build. It polls the latest sample once per 1 ms FreeRTOS tick, tracks sequence gaps and wraparound, and uses sensor timestamp differences for propagation. Repeated snapshots are ignored. Backward sequences, nonincreasing timestamps on new samples, and invalid gyro updates are rejected. The task marks the estimate stale after 25 ms of MCU time without a usable advance. If the link invalidates its sample after publishing data, the task reports link loss and the USART2 console reports the transport error. A failed link requires an MCU reset.
+The `attitude` task owns the estimator in the default HIL build. It polls the latest sample once per 1 ms FreeRTOS tick, tracks sequence gaps and wraparound, and uses sensor timestamp differences for propagation. Repeated snapshots are ignored. Backward sequences, nonincreasing timestamps on new samples, and invalid gyro updates are rejected. The task marks the estimate stale after 25 ms of MCU time without a usable advance. It reports link loss when the transport invalidates the sample during recovery. A simulator restart that resets sequence and time still requires an MCU reset until a simulator run handshake is defined.
 
 Each bench segment starts at identity with zero gyro bias. The first usable sample after startup, a stale period, or a sensor-time gap greater than 25 ms primes a new segment. The quaternion represents rotation relative to that segment's starting attitude. The live simulator starts in flight, so the task leaves absolute initialization and bias calibration for later. Its separate reference log begins with a stationary segment for offline bias calibration, then covers yaw, roll, and horizontal acceleration.
 
@@ -134,6 +134,7 @@ From the repository root, use Python 3 and a C compiler with the math library to
 
 ```sh
 python3 tests/hil_sensor_test.py -v
+python3 tests/hil_bench_attitude_test.py -v
 
 cc -std=c11 -Wall -Wextra -Werror -pedantic -O2 \
   -Iflight-app/Core/Inc \
@@ -168,7 +169,13 @@ For the DMA wrap test, run the following command with the loopback build already
 python3 tools/check_usart1_echo.py /dev/ttyUSB0 /dev/ttyACM0
 ```
 
-The script sends a 513-byte burst followed by a 16,384-byte stream, compares both echoes byte for byte, and checks USART2 for loopback errors. [`hil_link.c`](flight-app/Core/Src/hil_link.c) uses a 512-byte circular RX DMA buffer and a separate staging buffer. The transport reports a detected UART/DMA error or receive overrun on USART2 and stops until reset.
+The script sends a 513-byte burst followed by a 16,384-byte stream, compares both echoes byte for byte, and checks USART2 for loopback errors. [`hil_link.c`](flight-app/Core/Src/hil_link.c) uses a 512-byte circular RX DMA buffer and a separate staging buffer.
+
+On a transport fault, the link discards the published sensor and pending telemetry, aborts USART1 transfers, and attempts to restart RX from a clean DMA cursor and parser. The link waits 10 ms before each attempt and allows up to three restarts in a series of faults less than one second apart. USART2 reports whether it is restarting or stopping. A failed abort or exhausted budget stops the link until MCU reset.
+
+The Nucleo recovered from an injected framing error during a 200 Hz stream and returned fresh estimates again without an MCU reset. Four closely spaced test faults produced three restarts and then stopped the link.
+
+Inspect `hil_link_debug` over SWD for UART error counts, ring overruns, restart attempts, replacement of unread samples, and the link task's unused-stack low-water mark. FreeRTOS stack overflow, allocation failure, and assertion handlers record their reason in `rtos_fault` before stopping for debug. This record uses ordinary RAM.
 
 ### Binary receive and estimator bench test
 
@@ -185,3 +192,15 @@ Inspect `latest_sensor_valid` and `latest_sensor` over SWD. Expect a valid sampl
 The stream starts at sequence 43, advances sensor time by 5000 µs per sequence, and sends a level yaw at 1 rad/s. Observe `latest_sensor` and `attitude_debug` with a running SWD watch. Keep the sender running while pressing Nucleo RESET. Check that the USART2 boot banner reappears, that no USART1 HIL fault follows, and that both the receiver sequence and timestamp advance past their pre-reset values. If the watch reads during an update, resample until the sequence and timestamp agree.
 
 Within each uninterrupted segment, expect `attitude_debug.status` to be `ATTITUDE_TRACKING_RELATIVE` and the quaternion to follow `[cos(t/2), 0, 0, sin(t/2)]` for elapsed sensor time `t` in seconds since priming on the yaw stream. If the fixture and stream arrive within the same segment, the estimator first integrates the fixture's zero rate over the interval to the first yaw sample. Stop the sender and check that status changes to `ATTITUDE_STALE`. Compare `samples_used` and `samples_skipped` while streaming. Divide `last_update_cycles` and `max_update_cycles` by 96 to convert DWT cycles to µs at 96 MHz. These counts cover successful propagation calls and include any interrupt or task preemption during a call. Read `stack_low_water_bytes` for the minimum unused estimator stack observed so far, out of 1024 bytes.
+
+### Bidirectional HIL bench test
+
+Set `HIL_LINK_BENCH_TELEMETRY=1` in the CubeIDE Debug C preprocessor settings and flash the build. Use a single FTDI adapter connected to both USART1 pins and leave USART2 open for diagnostics. Run the checker and reset the MCU after it opens FTDI.
+
+```sh
+python3 tools/check_hil_telemetry.py /dev/ttyUSB0
+```
+
+The checker sends the README fixture, verifies the returned sequence, timestamp and identity quaternion, and waits for the stale status. It then runs a 200 Hz yaw test and checks source sample IDs, quaternion motion, and stream-loss reporting. The normal HIL and loopback builds retain their existing interfaces.
+
+Bench messages use version 1, type `0x7f`, and 39 wire bytes with COBS and a trailing zero. The 37 decoded bytes are little-endian and match `struct.pack("<BBHIQ4fBI", ...)`. Payload length `17` counts the four scalar-first quaternion floats and one fresh flag. The sequence and timestamp identify the sensor sample used. Fresh is `1` on accepted samples and `0` on a stale transition, with the last accepted sample and quaternion retained. The CRC covers bytes 0–32. USART1 DMA transmits the latest pending estimate and continues receiving sensor bytes during transmission. The bench format is provisional and carries no actuator commands.
