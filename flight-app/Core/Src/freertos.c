@@ -26,16 +26,47 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "hil_link.h"
+#if !HIL_LINK_LOOPBACK
+#include "attitude_estimator.h"
+#endif
 
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
+#if !HIL_LINK_LOOPBACK
+typedef enum
+{
+  ATTITUDE_WAITING_FOR_SAMPLE,
+  ATTITUDE_TRACKING_RELATIVE,
+  ATTITUDE_STALE,
+  ATTITUDE_LINK_LOST,
+} AttitudeTaskStatus;
+
+typedef struct
+{
+  AttitudeTaskStatus status;
+  uint32_t samples_used;
+  uint32_t samples_skipped;
+  uint32_t samples_rejected;
+  uint32_t segments_started;
+  uint32_t source_sample_seq;
+  uint64_t source_sample_time_us;
+  float q_body_to_ned[4];
+  uint32_t last_update_cycles;
+  uint32_t max_update_cycles;
+  uint32_t stack_low_water_bytes;
+} AttitudeTaskDebug;
+#endif
 
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#if !HIL_LINK_LOOPBACK
+#define ATTITUDE_MAX_SENSOR_GAP_US 25000U
+#define ATTITUDE_STALE_MS          25U
+#endif
 
 /* USER CODE END PD */
 
@@ -52,6 +83,17 @@ static const osThreadAttr_t hil_link_attributes = {
   .priority = osPriorityAboveNormal,
 };
 
+#if !HIL_LINK_LOOPBACK
+static const osThreadAttr_t attitude_task_attributes = {
+  .name = "attitude",
+  .stack_size = 1024U,
+  .priority = osPriorityNormal,
+};
+
+/* Written by the estimator task and inspected over SWD during HIL tests. */
+static volatile AttitudeTaskDebug attitude_debug;
+#endif
+
 /* USER CODE END Variables */
 /* Definitions for defaultTask */
 osThreadId_t defaultTaskHandle;
@@ -63,6 +105,9 @@ const osThreadAttr_t defaultTask_attributes = {
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
+#if !HIL_LINK_LOOPBACK
+static void AttitudeTask(void *argument);
+#endif
 
 /* USER CODE END FunctionPrototypes */
 
@@ -105,6 +150,12 @@ void MX_FREERTOS_Init(void) {
   {
     Error_Handler();
   }
+#if !HIL_LINK_LOOPBACK
+  if (osThreadNew(AttitudeTask, NULL, &attitude_task_attributes) == NULL)
+  {
+    Error_Handler();
+  }
+#endif
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -134,6 +185,124 @@ void StartDefaultTask(void *argument)
 
 /* Private application code --------------------------------------------------*/
 /* USER CODE BEGIN Application */
+#if !HIL_LINK_LOOPBACK
+static void AttitudeTask(void *argument)
+{
+  (void)argument;
+
+  /* Bench seed for a relative gyro trajectory. Absolute attitude is unknown
+   * when the simulator starts in flight. Bias is zero until calibration.
+   */
+  static const float bench_q[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+  static const float bench_bias_rad_s[3] = {0.0f, 0.0f, 0.0f};
+
+  AttitudeEstimator estimator = {0};
+  bool have_observed_sample = false;
+  bool have_usable_sample = false;
+  uint32_t observed_seq = 0U;
+  uint64_t observed_time_us = 0U;
+  uint32_t last_usable_tick = 0U;
+  osThreadId_t self = osThreadGetId();
+
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+
+  for (;; osDelay(1U))
+  {
+    HilSensorSample sample;
+    bool available = HilLink_GetLatestSensor(&sample);
+    uint32_t now = osKernelGetTickCount();
+    if (!available && have_observed_sample)
+    {
+      attitude_debug.status = ATTITUDE_LINK_LOST;
+    }
+    else if (attitude_debug.status == ATTITUDE_TRACKING_RELATIVE &&
+             now - last_usable_tick >= pdMS_TO_TICKS(ATTITUDE_STALE_MS))
+    {
+      attitude_debug.status = ATTITUDE_STALE;
+    }
+
+    /* A sample can remain in the latest-sample slot across polls, including
+     * after the stream has stopped.
+     */
+    if (!available || (have_observed_sample &&
+                       sample.sample_seq == observed_seq &&
+                       sample.sample_time_us == observed_time_us))
+    {
+      continue;
+    }
+    have_observed_sample = true;
+    observed_seq = sample.sample_seq;
+    observed_time_us = sample.sample_time_us;
+
+    /* Unsigned subtraction handles wrap from UINT32_MAX to zero. */
+    uint32_t seq_delta = sample.sample_seq - attitude_debug.source_sample_seq;
+    if (have_usable_sample && (seq_delta == 0U || seq_delta >= 0x80000000U ||
+                              sample.sample_time_us <= attitude_debug.source_sample_time_us))
+    {
+      ++attitude_debug.samples_rejected;
+      continue;
+    }
+
+    AttitudeEstimatorResult result = ATTITUDE_ESTIMATOR_NEEDS_INIT;
+    uint32_t elapsed_cycles = 0U;
+    if (attitude_debug.status == ATTITUDE_TRACKING_RELATIVE)
+    {
+      uint32_t start_cycles = DWT->CYCCNT;
+      result = AttitudeEstimator_Update(&estimator, sample.sample_time_us, sample.gyro_rad_s);
+      elapsed_cycles = DWT->CYCCNT - start_cycles;
+    }
+
+    if (result == ATTITUDE_ESTIMATOR_DISCONTINUITY || result == ATTITUDE_ESTIMATOR_NEEDS_INIT)
+    {
+      if (!AttitudeEstimator_Init(&estimator, bench_q, bench_bias_rad_s,
+                                  ATTITUDE_MAX_SENSOR_GAP_US))
+      {
+        Error_Handler();
+      }
+      result = AttitudeEstimator_Update(&estimator, sample.sample_time_us, sample.gyro_rad_s);
+      if (result != ATTITUDE_ESTIMATOR_PRIMED && attitude_debug.status == ATTITUDE_TRACKING_RELATIVE)
+      {
+        attitude_debug.status = ATTITUDE_STALE;
+      }
+    }
+
+    if (result == ATTITUDE_ESTIMATOR_PRIMED)
+    {
+      ++attitude_debug.segments_started;
+    }
+    else if (result == ATTITUDE_ESTIMATOR_UPDATED)
+    {
+      attitude_debug.last_update_cycles = elapsed_cycles;
+      if (elapsed_cycles > attitude_debug.max_update_cycles)
+      {
+        attitude_debug.max_update_cycles = elapsed_cycles;
+      }
+    }
+    else
+    {
+      ++attitude_debug.samples_rejected;
+      continue;
+    }
+
+    if (have_usable_sample)
+    {
+      attitude_debug.samples_skipped += seq_delta - 1U;
+    }
+    for (size_t i = 0U; i < 4U; ++i)
+    {
+      attitude_debug.q_body_to_ned[i] = estimator.q_body_to_ned[i];
+    }
+    attitude_debug.source_sample_seq = sample.sample_seq;
+    attitude_debug.source_sample_time_us = sample.sample_time_us;
+    attitude_debug.stack_low_water_bytes = osThreadGetStackSpace(self);
+    ++attitude_debug.samples_used;
+    last_usable_tick = now;
+    have_usable_sample = true;
+    attitude_debug.status = ATTITUDE_TRACKING_RELATIVE;
+  }
+}
+#endif
 
 /* USER CODE END Application */
 
