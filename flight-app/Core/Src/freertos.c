@@ -25,9 +25,15 @@
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+#include "usart.h"
 #include "hil_link.h"
 #if !HIL_LINK_LOOPBACK
 #include "attitude_estimator.h"
+#include <math.h>
+#include <stdio.h>
+
+/* Request floating-point formatting from newlib-nano for this console. */
+__asm__(".global _printf_float");
 #endif
 
 /* USER CODE END Includes */
@@ -99,6 +105,10 @@ static const osThreadAttr_t attitude_task_attributes = {
 
 /* Written by the estimator task and inspected over SWD during HIL tests. */
 static volatile AttitudeTaskDebug attitude_debug;
+static HilSensorSample console_sample;
+static const osThreadAttr_t console_attributes = {
+  .name = "console", .stack_size = 3072U, .priority = osPriorityBelowNormal,
+};
 #endif
 
 /* The debugger can inspect this record after a fatal RTOS fault. */
@@ -123,6 +133,7 @@ const osThreadAttr_t defaultTask_attributes = {
 /* USER CODE BEGIN FunctionPrototypes */
 #if !HIL_LINK_LOOPBACK
 static void AttitudeTask(void *argument);
+static void ConsoleTask(void *argument);
 #endif
 
 /* USER CODE END FunctionPrototypes */
@@ -142,7 +153,7 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE END Init */
 
   /* USER CODE BEGIN RTOS_MUTEX */
-  /* add mutexes, ... */
+  Console_InitLock();
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
@@ -171,7 +182,8 @@ void MX_FREERTOS_Init(void) {
     Error_Handler();
   }
 #if !HIL_LINK_LOOPBACK
-  if (osThreadNew(AttitudeTask, NULL, &attitude_task_attributes) == NULL)
+  if (osThreadNew(AttitudeTask, NULL, &attitude_task_attributes) == NULL ||
+      osThreadNew(ConsoleTask, NULL, &console_attributes) == NULL)
   {
     Error_Handler();
   }
@@ -248,6 +260,60 @@ static void publish_bench_attitude(bool fresh)
   HilLink_PublishBenchAttitude(&attitude);
 }
 #endif
+
+
+/* All formatting and serial I/O run below the link and estimator priorities. */
+static void ConsoleTask(void *argument)
+{
+  (void)argument;
+  static const char *const states[] = {"waiting", "tracking", "stale", "link lost"};
+  for (;; osDelay(250U))
+  {
+    taskENTER_CRITICAL();
+    HilSensorSample sample = console_sample;
+    AttitudeTaskDebug attitude = attitude_debug;
+    taskEXIT_CRITICAL();
+    HilRxCounts rx = HilLink_GetRxCounts();
+
+    char line[384];
+    int length = snprintf(line, sizeof(line),
+        "RX bytes=%lu parsed=%lu invalid=%lu | %s used=%lu skipped=%lu rejected=%lu",
+        (unsigned long)rx.bytes, (unsigned long)rx.parsed, (unsigned long)rx.invalid,
+        states[attitude.status], (unsigned long)attitude.samples_used,
+        (unsigned long)attitude.samples_skipped, (unsigned long)attitude.samples_rejected);
+    if (length < 0 || (size_t)length >= sizeof(line))
+      continue;
+
+    if (attitude.segments_started != 0U)
+    {
+      const float *q = attitude.q_body_to_ned;
+      const float to_deg = 57.2957795f;
+      float roll = atan2f(2*(q[0]*q[1]+q[2]*q[3]), 1-2*(q[1]*q[1]+q[2]*q[2]));
+      float sin_pitch = 2*(q[0]*q[2]-q[3]*q[1]);
+      float pitch = asinf(fmaxf(-1, fminf(1, sin_pitch)));
+      float yaw = atan2f(2*(q[0]*q[3]+q[1]*q[2]), 1-2*(q[2]*q[2]+q[3]*q[3]));
+      const float *g = sample.gyro_rad_s, *a = sample.accel_m_s2, *m = sample.mag_uT;
+      /* Print the uint64 timestamp as seconds.microseconds on nano printf. */
+      int extra = snprintf(line + length, sizeof(line) - length,
+          " | seq=%lu t=%lu.%06lus gyro(rad/s)=[%.3g %.3g %.3g]"
+          " accel(m/s2)=[%.3g %.3g %.3g] mag(uT)=[%.3g %.3g %.3g]"
+          " | relative R/P/Y(deg)=[%.1f %.1f %.1f]",
+          (unsigned long)sample.sample_seq, (unsigned long)(sample.sample_time_us / 1000000U),
+          (unsigned long)(sample.sample_time_us % 1000000U), g[0],g[1],g[2],
+          a[0],a[1],a[2], m[0],m[1],m[2], roll*to_deg,pitch*to_deg,yaw*to_deg);
+      if (extra < 0 || (size_t)extra >= sizeof(line) - length)
+        continue;
+      length += extra;
+    }
+    if ((size_t)length + 2U > sizeof(line))
+      continue;
+    line[length++] = '\r';
+    line[length++] = '\n';
+    Console_Lock();
+    (void)HAL_UART_Transmit(&huart2, (uint8_t *)line, (uint16_t)length, 100U);
+    Console_Unlock();
+  }
+}
 
 static void AttitudeTask(void *argument)
 {
@@ -358,6 +424,7 @@ static void AttitudeTask(void *argument)
     {
       attitude_debug.samples_skipped += seq_delta - 1U;
     }
+    console_sample = sample;
     for (size_t i = 0U; i < 4U; ++i)
     {
       attitude_debug.q_body_to_ned[i] = estimator.q_body_to_ned[i];

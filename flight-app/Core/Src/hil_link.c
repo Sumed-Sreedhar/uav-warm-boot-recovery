@@ -46,6 +46,16 @@ static volatile struct
 } hil_link_debug;
 
 #if !HIL_LINK_LOOPBACK
+static HilRxCounts rx_counts;
+
+HilRxCounts HilLink_GetRxCounts(void)
+{
+  taskENTER_CRITICAL();
+  HilRxCounts counts = rx_counts;
+  taskEXIT_CRITICAL();
+  return counts;
+}
+
 static HilSensorSample latest_sensor;
 static bool latest_sensor_valid;
 static bool latest_sensor_read;
@@ -272,9 +282,11 @@ static const char *run_link(void)
     }
     tx_busy = true;
 #else
+    rx_counts.bytes += available;
     HilSensorSample sample;
     for (uint32_t index = 0U; index < available; ++index)
     {
+      bool ends_frame = rx_staging[index] == 0U && parser.length != 0U;
       if (HilSensor_PushByte(&parser, rx_staging[index], &sample))
       {
         taskENTER_CRITICAL();
@@ -282,10 +294,15 @@ static const char *run_link(void)
         {
           ++hil_link_debug.unread_samples_replaced;
         }
+        ++rx_counts.parsed;
         latest_sensor = sample;
         latest_sensor_valid = true;
         latest_sensor_read = false;
         taskEXIT_CRITICAL();
+      }
+      else if (ends_frame)
+      {
+        ++rx_counts.invalid;
       }
     }
 #endif
@@ -318,10 +335,12 @@ static void report_error(const char *error, bool retry)
 #endif
   static const uint8_t retry_text[] = " (restarting)\r\n";
   static const uint8_t stop_text[] = " (stopped)\r\n";
+  Console_Lock();
   (void)HAL_UART_Transmit(&huart2, prefix, sizeof(prefix) - 1U, 100U);
   (void)HAL_UART_Transmit(&huart2, (const uint8_t *)error, (uint16_t)strlen(error), 100U);
   (void)HAL_UART_Transmit(&huart2, retry ? retry_text : stop_text,
                           retry ? sizeof(retry_text) - 1U : sizeof(stop_text) - 1U, 100U);
+  Console_Unlock();
 }
 
 void HilLink_Task(void *argument)

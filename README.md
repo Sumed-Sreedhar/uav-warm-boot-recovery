@@ -161,7 +161,9 @@ picocom -b 921600 /dev/ttyUSB0  # External adapter
 
 Open the USART2 port before pressing **RESET**. Expect `flight-app boot` on ST-LINK and one full LD2 blink cycle per second. The default firmware receives binary HIL frames on USART1. The transport publishes the latest complete sample through `HilLink_GetLatestSensor` for a task to read and check for freshness.
 
-Define `HIL_LINK_LOOPBACK=1` in the CubeIDE C compiler's preprocessor settings and rebuild for the echo bench test. This build prints `USART1 hello test` after reset and echoes bytes on USART1. In the adapter terminal, type `hello` with local echo off and expect it back once. Exit both Picocom sessions with **Ctrl+A**, then **Ctrl+X**.
+In the normal HIL build, USART2 prints a live summary four times per second. Open only the ST-LINK console in Picocom. In a second terminal run `python3 tools/send_hil_sensor.py /dev/ttyUSB0 --stream`. Each summary shows cumulative RX bytes, valid and invalid frame counts, estimator state, and the decoded values and relative roll/pitch/yaw for the last used sample. Ctrl+C stops the sender. Reset the board when restarting a sender whose sequence and timestamp return to the beginning.
+
+Define `HIL_LINK_LOOPBACK=1` in the CubeIDE C compiler's preprocessor settings and rebuild for the echo bench test. This build echoes bytes on USART1. In the adapter terminal, type `hello` with local echo off and expect it back once. Exit both Picocom sessions with **Ctrl+A**, then **Ctrl+X**.
 
 For the DMA wrap test, run the following command with the loopback build already running. Substitute the port paths from `/dev/serial/by-id/` as needed.
 

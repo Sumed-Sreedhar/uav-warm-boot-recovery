@@ -19,6 +19,15 @@
 void HilLink_Task(void *argument);
 
 #if !HIL_LINK_LOOPBACK
+typedef struct
+{
+  uint32_t bytes;
+  uint32_t parsed;
+  uint32_t invalid;
+} HilRxCounts;
+
+HilRxCounts HilLink_GetRxCounts(void);
+
 /* Copies the latest complete sample. Call from task context.
  * Returns false before the first sample or after a transport failure.
  * The caller is responsible for checking freshness.

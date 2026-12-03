@@ -1,3 +1,6 @@
 /.metadata/
 /flight-app/Debug/
 /flight-app/Release/
+/flight-app/Partitioned/
+/bootloader/Debug/
+/bootloader/Release/
