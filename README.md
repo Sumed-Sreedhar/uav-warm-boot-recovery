@@ -187,11 +187,11 @@ Additional lines appear for frame-size, COBS, sensor-header, or CRC failures and
 
 ### Check USART1 transmit before streaming
 
-Open a serial terminal on the simulator laptop's FTDI port at 921600 baud, 8N1, no flow control, then reset the Nucleo. The normal HIL build prints `USART1 TX ready | waiting for HIL input` once at boot. This checks D8/PA9 → FTDI RXD and the shared ground. Close the terminal before opening the port with Phoenix. Reception in the other direction is confirmed by `USART1 OK` on USART2 once the simulator sends valid sensor frames.
+Set `HIL_LINK_CONTROL=0` and rebuild for the startup text check. Open a serial terminal on the simulator laptop's FTDI port at 921600 baud, 8N1, no flow control, then reset the Nucleo. The normal HIL build prints `USART1 TX ready | waiting for HIL input` once at boot. This checks D8/PA9 → FTDI RXD and the shared ground. Close the terminal before opening the port with Phoenix. Reception in the other direction is confirmed by `USART1 OK` on USART2 once the simulator sends valid sensor frames.
 
 ### Optional USART1 loopback
 
-Enable `HIL_LINK_LOOPBACK=1` in the active app configuration and rebuild for an echo-only bench session. USART1 echoes input bytes. The startup message is disabled in loopback and binary bench-telemetry builds. Close any serial terminals on both ports before running the checker.
+Set `HIL_LINK_CONTROL=0` and `HIL_LINK_LOOPBACK=1` in the active app configuration and rebuild for an echo-only bench session. USART1 echoes input bytes. The startup message is disabled in loopback and binary bench-telemetry builds. Close any serial terminals on both ports before running the checker.
 
 For the DMA wrap test, run the following command with the loopback build already running. Substitute the port paths from `/dev/serial/by-id/` as needed.
 
@@ -217,7 +217,7 @@ Within each uninterrupted segment, expect `attitude_debug.status` to be `ATTITUD
 
 ### Bidirectional HIL bench test
 
-Enable `HIL_LINK_BENCH_TELEMETRY=1` in the active app configuration with loopback disabled, rebuild, and flash the corresponding ELF. Use a single FTDI adapter connected to both USART1 pins and leave USART2 open for diagnostics. Run the checker and reset the MCU after it opens FTDI.
+Set `HIL_LINK_CONTROL=0` and `HIL_LINK_BENCH_TELEMETRY=1` in the active app configuration with loopback disabled, rebuild, and flash the corresponding ELF. Use a single FTDI adapter connected to both USART1 pins and leave USART2 open for diagnostics. Run the checker and reset the MCU after it opens FTDI.
 
 ```sh
 python3 tools/check_hil_telemetry.py /dev/ttyUSB0
@@ -229,8 +229,8 @@ Bench messages use version 1, type `0x7f`, and 39 wire bytes with COBS and a tra
 
 ### Phoenix closed-loop baseline
 
-Enable `HIL_LINK_CONTROL=1` in the flight app's C compiler preprocessor
-symbols for the active CubeIDE configuration and clean-build the app. Use this
+The flight app's Debug and Release CubeIDE configurations define
+`HIL_LINK_CONTROL=1`. Clean-build the app in the active configuration. Use this
 mode with the partitioned bootloader and the same USART1 wiring. Enable only
 one of control, loopback, and bench telemetry. USART1 is binary-only in control
 mode, and USART2 remains available for the console.
