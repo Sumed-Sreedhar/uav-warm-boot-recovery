@@ -93,7 +93,7 @@ The proposed control return frame carries the source sensor sequence, estimated 
 
 The `attitude` task owns the estimator in the default HIL build. It polls the latest sample once per 1 ms FreeRTOS tick, tracks sequence gaps and wraparound, and uses sensor timestamp differences for propagation. Repeated snapshots are ignored. Backward sequences, nonincreasing timestamps on new samples, and invalid gyro updates are rejected. The task marks the estimate stale after 25 ms of MCU time without a usable advance. It reports link loss when the transport invalidates the sample during recovery. A simulator restart that resets sequence and time still requires an MCU reset until a simulator run handshake is defined.
 
-Each bench segment starts at identity with zero gyro bias. The first usable sample after startup, a stale period, or a sensor-time gap greater than 25 ms primes a new segment. The quaternion represents rotation relative to that segment's starting attitude. The live simulator starts in flight, so the task leaves absolute initialization and bias calibration for later. Its separate reference log begins with a stationary segment for offline bias calibration, then covers yaw, roll, and horizontal acceleration.
+Each bench segment starts at identity with zero gyro bias. The first usable sample after startup, transport link loss, or a sensor-time gap greater than 25 ms primes a new segment. The MCU-time stale timeout only marks output freshness. After a receive delay, an advancing sample within the sensor-time gap limit resumes propagation from the existing attitude. The quaternion represents rotation relative to that segment's starting attitude. The live simulator starts in flight, so the task leaves absolute initialization and bias calibration for later. Its separate reference log begins with a stationary segment for offline bias calibration, then covers yaw, roll, and horizontal acceleration.
 
 ## Planned watchdog recovery
 
@@ -172,20 +172,26 @@ Connect a **3.3 V logic** FTDI adapter for USART1: TXD → D2 (PA10), RXD → D8
    python3 tools/send_hil_sensor.py /dev/ttyUSB0 --bench
    ```
 
-3. When the sender says FTDI is open, press **RESET**. USART2 prints `flight-app boot`, then `waiting`. LD2 blinks once per second. Press **Enter** in the sender terminal to send the stationary fixture. Look for `parsed=1`, `seq=42`, and `t=0.210000s`.
-4. Press **Enter** again to stream synthetic yaw at 1 rad/s. The console shows `tracking` and changing relative yaw. Press **Ctrl+C** in the sender terminal to stop. After 25 ms without a usable advance, the estimator marks the last sample `stale`; the next console update shows it. Exit Picocom with **Ctrl+A**, then **Ctrl+X**.
+3. When the sender says FTDI is open, press **RESET**. USART2 prints `flight-app boot` and the expected USART1 settings. LD2 blinks once per second. Press **Enter** in the sender terminal to send the stationary fixture. Look for `valid=1`, `seq=42`, and `t=0.210s`.
+4. Press **Enter** again to stream synthetic yaw at 1 rad/s. The console shows about 200 valid frames per second, `tracking`, and changing relative yaw. Press **Ctrl+C** in the sender terminal to stop. The estimator marks its last sample `stale` after 25 ms without a usable advance. The console reports the change on its next update. Exit Picocom with **Ctrl+A**, then **Ctrl+X**.
 
-The console refreshes about four times per second while the sensor link runs at 200 Hz. This line was captured on the board during the malformed-frame test:
+For a two-laptop simulator run, use Phoenix with `HIL_PORT` set to the FTDI port on the simulator laptop in place of the bench sender. Keep the USART2 console on the debugging laptop. During streaming, USART2 prints one status line per second:
 
 ```text
-RX bytes=5281 parsed=91 invalid=1 | tracking used=91 skipped=0 rejected=0 | seq=132 t=0.660000s gyro(rad/s)=[0 0 1] accel(m/s2)=[0 0 -9.81] mag(uT)=[19.9 -9.47 44] | relative R/P/Y(deg)=[0.0 0.0 25.5]
+USART1 OK 200 valid/s | valid=200 used=200 | tracking | seq=199 t=1.000s | rel R/P/Y(deg)=+0.0/+0.0/+0.0 | gyro(rad/s)=[0 0 0] accel(m/s2)=[0 0 -9.8] mag(uT)=[22 0 44]
 ```
 
-`parsed` and `invalid` count valid and malformed frames at the parser. `used`, `skipped`, and `rejected` are estimator counters. The sequence, sensor timestamp, three decoded vectors, and relative roll/pitch/yaw describe the last sample used by the estimator. An isolated fixture can already show `stale` by the next console refresh. A link fault that invalidates a previously observed sample can show `link lost`.
+`USART1 OK` confirms receipt of CRC-valid HIL v1 frames at the configured UART settings. `valid` counts accepted frames and `used` counts samples consumed by the estimator. The sequence, time, three vectors, and relative attitude describe the last sample used. An isolated fixture can already be `stale` by the time the console prints it.
+
+Additional lines appear for frame-size, COBS, sensor-header, or CRC failures and for samples skipped or rejected by the estimator. UART and DMA faults report the specific hardware error and whether the receiver is restarting or stopped. A framing error can indicate a baud, 8N1, or wiring problem. The console also distinguishes an idle input from bytes that never produce a valid HIL frame.
+
+### Check USART1 transmit before streaming
+
+Open a serial terminal on the simulator laptop's FTDI port at 921600 baud, 8N1, no flow control, then reset the Nucleo. The normal HIL build prints `USART1 TX ready | waiting for HIL input` once at boot. This checks D8/PA9 → FTDI RXD and the shared ground. Close the terminal before opening the port with Phoenix. Reception in the other direction is confirmed by `USART1 OK` on USART2 once the simulator sends valid sensor frames.
 
 ### Optional USART1 loopback
 
-Enable `HIL_LINK_LOOPBACK=1` in the active app configuration and rebuild for an echo-only bench session. USART1 echoes input bytes; the startup test greeting has been removed. Close any serial terminals on both ports before running the checker.
+Enable `HIL_LINK_LOOPBACK=1` in the active app configuration and rebuild for an echo-only bench session. USART1 echoes input bytes. The startup message is disabled in loopback and binary bench-telemetry builds. Close any serial terminals on both ports before running the checker.
 
 For the DMA wrap test, run the following command with the loopback build already running. Substitute the port paths from `/dev/serial/by-id/` as needed.
 
@@ -220,3 +226,38 @@ python3 tools/check_hil_telemetry.py /dev/ttyUSB0
 The checker sends the README fixture, verifies the returned sequence, timestamp and identity quaternion, and waits for the stale status. It then runs a 200 Hz yaw test and checks source sample IDs, quaternion motion, and stream-loss reporting. The normal HIL and loopback builds retain their existing interfaces.
 
 Bench messages use version 1, type `0x7f`, and 39 wire bytes with COBS and a trailing zero. The 37 decoded bytes are little-endian and match `struct.pack("<BBHIQ4fBI", ...)`. Payload length `17` counts the four scalar-first quaternion floats and one fresh flag. The sequence and timestamp identify the sensor sample used. Fresh is `1` on accepted samples and `0` on a stale transition, with the last accepted sample and quaternion retained. The CRC covers bytes 0–32. USART1 DMA transmits the latest pending estimate and continues receiving sensor bytes during transmission. The bench format is provisional and carries no actuator commands.
+
+### Phoenix closed-loop baseline
+
+Enable `HIL_LINK_CONTROL=1` in the flight app's C compiler preprocessor
+symbols for the active CubeIDE configuration and clean-build the app. Use this
+mode with the partitioned bootloader and the same USART1 wiring. Enable only
+one of control, loopback, and bench telemetry. USART1 is binary-only in control
+mode, and USART2 remains available for the console.
+
+Start the board before starting a fresh Phoenix server with `HIL_PORT` set
+to the FTDI port. This baseline assumes Phoenix's level, north-facing start and
+its configured constant gyro bias `[0.020, -0.015, 0.010] rad/s`. The board
+primes only from the first five live sensor samples (up to 25 ms of simulator
+time) and sends the first motor commands after the first attitude propagation.
+Phoenix applies hover until it receives a command and holds the last applied
+command during silence. After a sensor-time discontinuity or a mid-run MCU
+reset, restart the board and Phoenix together to establish a fresh baseline.
+
+The controller uses Phoenix's outer attitude P loop, inner rate PI loop, and
+fixed hover collective, with the integral advanced by the sensor time delta.
+Commands are normalized thrust in **FR, RL, FL, RR** order. The type `2`
+return frame is 48 bytes on the wire. Its decoded header is version 1,
+type 2, and little-endian payload length 38. The payload is
+`<I4f4fBB`: source sensor sequence, four motor commands, scalar-first
+body-to-NED quaternion, boot path `0` (NONE), and flags `1` (control active).
+A little-endian CRC-32 covers the header and payload. COBS and the trailing
+zero use the same convention as the sensor stream.
+
+Run the host mixer and actuator-frame regression from the repository root:
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror -pedantic -O2 -Iflight-app/Core/Inc \
+  tests/hil_control_test.c flight-app/Core/Src/hil_control.c -lm -o /tmp/warmboot-control-test
+/tmp/warmboot-control-test
+```

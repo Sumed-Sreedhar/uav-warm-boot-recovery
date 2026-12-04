@@ -14,10 +14,10 @@
 #define RESTART_DELAY  pdMS_TO_TICKS(10U)
 #define RESTART_WINDOW pdMS_TO_TICKS(1000U)
 
-#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
 #define TX_COMPLETE    (1U << 1)
 #endif
-#if HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
 #define TX_PENDING     (1U << 3)
 #endif
 
@@ -77,38 +77,60 @@ bool HilLink_GetLatestSensor(HilSensorSample *sample)
 static osThreadId_t volatile link_task;
 static volatile bool link_active;
 static volatile uint32_t rx_produced;
+static volatile uint32_t pending_uart_errors;
 
-#if HIL_LINK_BENCH_TELEMETRY
-static HilBenchAttitude pending_attitude;
-static bool attitude_pending;
-/* Byte zero can resynchronize the receiver after an interrupted TX. */
-static uint8_t attitude_tx_buffer[1U + HIL_BENCH_ATTITUDE_WIRE_SIZE];
+#if HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
+#if HIL_LINK_CONTROL
+#define TX_FRAME_SIZE HIL_ACTUATOR_WIRE_SIZE
+#else
+#define TX_FRAME_SIZE HIL_BENCH_ATTITUDE_WIRE_SIZE
+#endif
+static uint8_t pending_frame[TX_FRAME_SIZE];
+static bool frame_pending;
+/* Byte zero resynchronizes Phoenix after an interrupted TX. */
+static uint8_t frame_tx_buffer[1U + TX_FRAME_SIZE];
 
-void HilLink_PublishBenchAttitude(const HilBenchAttitude *attitude)
+static void publish_frame(const uint8_t wire[TX_FRAME_SIZE])
 {
   taskENTER_CRITICAL();
   if (link_active)
   {
-    pending_attitude = *attitude;
-    attitude_pending = true;
+    memcpy(pending_frame, wire, sizeof(pending_frame));
+    frame_pending = true;
     /* Keep the task handle valid until the notification has been posted. */
     (void)osThreadFlagsSet(link_task, TX_PENDING);
   }
   taskEXIT_CRITICAL();
 }
 
-static bool take_pending_attitude(HilBenchAttitude *attitude)
+static bool take_pending_frame(void)
 {
   taskENTER_CRITICAL();
-  bool pending = attitude_pending;
+  bool pending = frame_pending;
   if (pending)
   {
-    *attitude = pending_attitude;
-    attitude_pending = false;
+    memcpy(&frame_tx_buffer[1], pending_frame, sizeof(pending_frame));
+    frame_pending = false;
   }
   taskEXIT_CRITICAL();
   return pending;
 }
+
+#if HIL_LINK_CONTROL
+void HilLink_PublishActuator(const HilActuator *actuator)
+{
+  uint8_t wire[TX_FRAME_SIZE];
+  HilActuator_Encode(actuator, wire);
+  publish_frame(wire);
+}
+#else
+void HilLink_PublishBenchAttitude(const HilBenchAttitude *attitude)
+{
+  uint8_t wire[TX_FRAME_SIZE];
+  HilBenchAttitude_Encode(attitude, wire);
+  publish_frame(wire);
+}
+#endif
 #endif
 
 /* The UART and DMA interrupts share a preemption priority.
@@ -147,7 +169,7 @@ void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *uart, uint16_t size)
   }
 }
 
-#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *uart)
 {
   if (uart == &huart1 && link_active)
@@ -164,6 +186,7 @@ void HAL_UART_ErrorCallback(UART_HandleTypeDef *uart)
     uint32_t error = uart->ErrorCode;
     ++hil_link_debug.uart_error_events;
     hil_link_debug.last_uart_error = error;
+    pending_uart_errors |= error;
     hil_link_debug.parity_errors += (error & HAL_UART_ERROR_PE) != 0U;
     hil_link_debug.noise_errors += (error & HAL_UART_ERROR_NE) != 0U;
     hil_link_debug.framing_errors += (error & HAL_UART_ERROR_FE) != 0U;
@@ -177,13 +200,13 @@ static const char *run_link(void)
 {
   uint32_t consumed = 0U;
   uint32_t wait_flags = RX_PROGRESS | UART_ERROR;
-#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
   wait_flags |= TX_COMPLETE;
   bool tx_busy = false;
 #endif
-#if HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
   wait_flags |= TX_PENDING;
-  bool sync_tx = hil_link_debug.restart_attempts != 0U;
+  bool sync_tx = HIL_LINK_CONTROL || hil_link_debug.restart_attempts != 0U;
 #endif
 #if !HIL_LINK_LOOPBACK
   HilSensorParser parser = {0};
@@ -196,6 +219,7 @@ static const char *run_link(void)
   }
   taskENTER_CRITICAL();
   rx_produced = 0U;
+  pending_uart_errors = 0U;
   link_active = true;
   HAL_StatusTypeDef status = HAL_UARTEx_ReceiveToIdle_DMA(&huart1, rx_buffer, sizeof(rx_buffer));
   taskEXIT_CRITICAL();
@@ -223,23 +247,21 @@ static const char *run_link(void)
       hil_link_debug.stack_low_water_bytes = osThreadGetStackSpace(link_task);
       last_stack_check = now;
     }
-#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY
+#if HIL_LINK_LOOPBACK || HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
     if ((flags & TX_COMPLETE) != 0U)
     {
       tx_busy = false;
     }
 #endif
-#if HIL_LINK_BENCH_TELEMETRY
-    HilBenchAttitude attitude;
-    if (!tx_busy && take_pending_attitude(&attitude))
+#if HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
+    if (!tx_busy && take_pending_frame())
     {
-      HilBenchAttitude_Encode(&attitude, &attitude_tx_buffer[1]);
       uint16_t offset = sync_tx ? 0U : 1U;
-      if (HAL_UART_Transmit_DMA(&huart1, &attitude_tx_buffer[offset],
-                               (uint16_t)(sizeof(attitude_tx_buffer) - offset)) != HAL_OK)
+      if (HAL_UART_Transmit_DMA(&huart1, &frame_tx_buffer[offset],
+                               (uint16_t)(sizeof(frame_tx_buffer) - offset)) != HAL_OK)
       {
         ++hil_link_debug.tx_start_failures;
-        return "bench telemetry TX DMA start failed";
+        return "HIL frame TX DMA start failed";
       }
       sync_tx = false;
       tx_busy = true;
@@ -286,9 +308,9 @@ static const char *run_link(void)
     HilSensorSample sample;
     for (uint32_t index = 0U; index < available; ++index)
     {
-      bool ends_frame = rx_staging[index] == 0U && parser.length != 0U;
-      if (HilSensor_PushByte(&parser, rx_staging[index], &sample))
+      switch (HilSensor_PushByteWithStatus(&parser, rx_staging[index], &sample))
       {
+      case HIL_SENSOR_VALID:
         taskENTER_CRITICAL();
         if (latest_sensor_valid && !latest_sensor_read)
         {
@@ -299,10 +321,21 @@ static const char *run_link(void)
         latest_sensor_valid = true;
         latest_sensor_read = false;
         taskEXIT_CRITICAL();
-      }
-      else if (ends_frame)
-      {
-        ++rx_counts.invalid;
+        break;
+      case HIL_SENSOR_BAD_SIZE:
+        ++rx_counts.bad_size;
+        break;
+      case HIL_SENSOR_BAD_COBS:
+        ++rx_counts.bad_cobs;
+        break;
+      case HIL_SENSOR_BAD_HEADER:
+        ++rx_counts.bad_header;
+        break;
+      case HIL_SENSOR_BAD_CRC:
+        ++rx_counts.bad_crc;
+        break;
+      case HIL_SENSOR_INCOMPLETE:
+        break;
       }
     }
 #endif
@@ -317,8 +350,8 @@ static HAL_StatusTypeDef stop_link(void)
 #if !HIL_LINK_LOOPBACK
   latest_sensor_valid = false;
 #endif
-#if HIL_LINK_BENCH_TELEMETRY
-  attitude_pending = false;
+#if HIL_LINK_BENCH_TELEMETRY || HIL_LINK_CONTROL
+  frame_pending = false;
 #endif
   taskEXIT_CRITICAL();
 
@@ -326,20 +359,41 @@ static HAL_StatusTypeDef stop_link(void)
   return HAL_UART_Abort(&huart1);
 }
 
-static void report_error(const char *error, bool retry)
+static void write_console(const char *text)
+{
+  (void)HAL_UART_Transmit(&huart2, (const uint8_t *)text, (uint16_t)strlen(text), 100U);
+}
+
+static void report_error(const char *error, uint32_t uart_errors, const char *action)
 {
 #if HIL_LINK_LOOPBACK
-  static const uint8_t prefix[] = "USART1 loopback: ";
+  const char *prefix = "USART1 loopback: ";
 #else
-  static const uint8_t prefix[] = "USART1 HIL: ";
+  const char *prefix = "USART1 HIL: ";
 #endif
-  static const uint8_t retry_text[] = " (restarting)\r\n";
-  static const uint8_t stop_text[] = " (stopped)\r\n";
+  static const struct
+  {
+    uint32_t flag;
+    const char *description;
+  } uart_faults[] = {
+    {HAL_UART_ERROR_FE, " | framing error (check baud, 8N1 and wiring)"},
+    {HAL_UART_ERROR_NE, " | line noise"},
+    {HAL_UART_ERROR_PE, " | parity error"},
+    {HAL_UART_ERROR_ORE, " | UART RX overrun"},
+    {HAL_UART_ERROR_DMA, " | DMA fault"},
+  };
+
   Console_Lock();
-  (void)HAL_UART_Transmit(&huart2, prefix, sizeof(prefix) - 1U, 100U);
-  (void)HAL_UART_Transmit(&huart2, (const uint8_t *)error, (uint16_t)strlen(error), 100U);
-  (void)HAL_UART_Transmit(&huart2, retry ? retry_text : stop_text,
-                          retry ? sizeof(retry_text) - 1U : sizeof(stop_text) - 1U, 100U);
+  write_console(prefix);
+  write_console(error);
+  for (size_t i = 0U; i < sizeof(uart_faults) / sizeof(uart_faults[0]); ++i)
+  {
+    if ((uart_errors & uart_faults[i].flag) != 0U)
+    {
+      write_console(uart_faults[i].description);
+    }
+  }
+  write_console(action);
   Console_Unlock();
 }
 
@@ -360,9 +414,15 @@ void HilLink_Task(void *argument)
     }
     previous_fault = now;
 
-    bool retry = stop_link() == HAL_OK && restarts < MAX_RESTARTS;
+    bool stopped = stop_link() == HAL_OK;
+    bool retry = stopped && restarts < MAX_RESTARTS;
     hil_link_debug.stack_low_water_bytes = osThreadGetStackSpace(link_task);
-    report_error(error, retry);
+    const char *action = " (restarting)\r\n";
+    if (!retry)
+    {
+      action = stopped ? " (stopped: restart limit)\r\n" : " (stopped: UART abort failed)\r\n";
+    }
+    report_error(error, pending_uart_errors, action);
     if (!retry)
     {
       break;

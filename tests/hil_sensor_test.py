@@ -2,6 +2,7 @@
 """Build the standalone C parser and test it with Python-generated HIL frames."""
 
 import ctypes as c
+from enum import IntEnum
 from pathlib import Path
 import struct
 import subprocess
@@ -14,6 +15,15 @@ CORE = Path(__file__).resolve().parents[1] / "flight-app" / "Core"
 VECTORS = (0.0, 0.0, 0.0, 0.0, 0.0, -9.80665, 22.0, 0.0, 44.0)
 FRAME_SIZE = 58
 RING_SIZE = 512
+
+
+class Result(IntEnum):
+    INCOMPLETE = 0
+    VALID = 1
+    BAD_SIZE = 2
+    BAD_COBS = 3
+    BAD_HEADER = 4
+    BAD_CRC = 5
 
 
 def encode_cobs(data):
@@ -67,9 +77,13 @@ class SensorParserTest(unittest.TestCase):
             ],
             check=True,
         )
-        cls.push = c.CDLL(str(library)).HilSensor_PushByte
+        driver = c.CDLL(str(library))
+        cls.push = driver.HilSensor_PushByte
         cls.push.argtypes = [c.POINTER(Parser), c.c_uint8, c.POINTER(Sample)]
         cls.push.restype = c.c_bool
+        cls.push_with_status = driver.HilSensor_PushByteWithStatus
+        cls.push_with_status.argtypes = cls.push.argtypes
+        cls.push_with_status.restype = c.c_int
 
     def setUp(self):
         self.parser = Parser()
@@ -118,23 +132,28 @@ class SensorParserTest(unittest.TestCase):
     def test_invalid_frames_and_resynchronization(self):
         frame = sensor_frame()
         damaged = bytearray(frame)
-        damaged[4] ^= 0x80  # Changes data without changing COBS structure.
+        damaged[5] ^= 0x80  # Flip the encoded sequence byte without changing COBS structure.
         bad_frames = {
-            "crc": damaged,
-            "version": sensor_frame(version=2),
-            "type": sensor_frame(msg_type=2),
-            "length": sensor_frame(length=35),
-            "invalid COBS": b"\xff" + frame[1:],
-            "oversize": b"\x01" + frame,
-            "missing delimiter": frame[:-1] + frame,
-            "reset mid-frame": frame[12:],
-            "empty": b"\0\0",
+            "crc": (damaged, Result.BAD_CRC),
+            "version": (sensor_frame(version=2), Result.BAD_HEADER),
+            "type": (sensor_frame(msg_type=2), Result.BAD_HEADER),
+            "length": (sensor_frame(length=35), Result.BAD_HEADER),
+            "invalid COBS": (b"\xff" + frame[1:], Result.BAD_COBS),
+            "oversize": (b"\x01" + frame, Result.BAD_SIZE),
+            "missing delimiter": (frame[:-1] + frame, Result.BAD_SIZE),
+            "reset mid-frame": (frame[12:], Result.BAD_SIZE),
+            "empty": (b"\0\0", Result.INCOMPLETE),
         }
-        for reason, bad in bad_frames.items():
+        for reason, (bad, expected) in bad_frames.items():
             with self.subTest(reason=reason):
                 self.sample.seq = 123
-                self.assertEqual(self.feed(bad), [])
+                statuses = [
+                    self.push_with_status(c.byref(self.parser), byte, c.byref(self.sample))
+                    for byte in bad
+                ]
+                self.assertEqual(statuses, [Result.INCOMPLETE] * (len(bad) - 1) + [expected])
                 self.assertEqual(self.sample.seq, 123)
+                self.assertEqual(self.feed(bad), [])
                 self.assertEqual(self.feed(frame), [42])
 
 
