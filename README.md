@@ -1,50 +1,46 @@
 # UAV Warm-Boot Recovery
 
-Embedded C firmware for an **STM32F446RE** flight computer. The project measures how quickly the MCU can resume valid control after a watchdog reset and whether its saved attitude is still usable. A separate Python simulator supplies sensor readings and ground truth for closed-loop hardware-in-the-loop (HIL) tests.
+**Board status · December 4, 2026.** The NUCLEO-F446RE boots through a custom bootloader into a FreeRTOS flight application. A laptop sends synthetic sensor packets at 200 Hz. The STM32 validates them, estimates relative attitude, and shows the decoded readings and estimated roll, pitch, and yaw on the ST-LINK serial console. To reproduce the hardware demonstration, see [Build and flash](#build-and-flash-the-two-images) and [Watch the live console](#watch-the-live-console).
 
-## Planned system overview
+The research question is how quickly a flight computer can resume valid control after a watchdog reset while the simulated aircraft keeps moving. The current bench establishes the cold-start baseline. Live simulator integration, comparison against attitude ground truth, PID and actuator output, and watchdog checkpoint recovery are the remaining stages.
+
+## Running system
 
 ```mermaid
 flowchart LR
-    subgraph SIM["Laptop · Python simulator"]
-        D["Vehicle dynamics"]
-        S["Simulated gyro, accelerometer, magnetometer"]
-        G["Ground truth and test log"]
-        D --> S
-        D --> G
-    end
-
-    subgraph MCU["STM32F446RE"]
-        subgraph APP["Flight application"]
-            A["Cold startup or warm entry"]
-            R["USART1 RX · circular DMA and frame parser"]
-            F["Periodic FreeRTOS task · attitude estimator and PID"]
-            T["USART1 TX · control output"]
-            A --> F
-            R --> F --> T
-        end
-        C[("Retained SRAM1 · two checkpoint slots")]
-        B["Future bootloader · reset classification and recovery"]
-        F -->|"Save after control update"| C
-        C -->|"Read retained checkpoint"| B
-        B -->|"Application handoff"| A
-    end
-
-    S -->|"Sensor frames · 921600 baud"| R
-    T -->|"Control frame with source sample sequence"| D
+    B["Bootloader"] -->|"Cold handoff"| A["Flight app"]
+    A --> E["FreeRTOS attitude task"]
+    S["Laptop sensor sender"] -->|"USART1 · 200 Hz"| R["RX DMA ring and packet parser"]
+    R -->|"Latest valid sample"| E
+    E -->|"Decoded sample and relative attitude"| C["USART2 · ST-LINK console"]
+    E -->|"Optional binary telemetry"| T["USART1 TX DMA to laptop"]
 ```
 
-The simulator advances in real time, including during MCU resets. In the planned closed loop, a periodic flight task will consume the latest fresh sensor sample, update the attitude estimate, and run PID. Ground truth stays on the laptop for evaluation. USART2 provides the debug console.
+The [bootloader project](bootloader/) owns reset entry. The [flight application](flight-app/) owns the UARTs, DMA, parser, estimator, and console. The [host tools](tools/) generate inputs and check serial replies. The [host tests](tests/) exercise packet parsing, estimator math, and telemetry encoding.
 
 ## Implementation and verification status
 
-| Component | Current status |
+| Hardware or host check | Recorded result |
 | --- | --- |
-| NUCLEO-F446RE bring-up | Verified the USART2 boot banner and FreeRTOS LD2 heartbeat on the board. |
-| USART1 DMA transport | Verified the startup banner and short echo in the loopback build. At 921600 baud the board echoed 513-byte and 16,384-byte bursts byte for byte, with no USART2 loopback errors. |
-| HIL sensor receive path | The NUCLEO-F446RE decoded the 58-byte fixture and resumed publishing advancing sequences and timestamps after a hardware reset during a synthetic 200 Hz stream. Host tests cover decoded values, split frames, simulated ring wraps, and resynchronization. |
-| Attitude estimator | The FreeRTOS task tracked synthetic yaw at 1 rad/s on the NUCLEO-F446RE and marked the estimate stale when the stream stopped. The Debug bench runs recorded up to 2191 DWT cycles (22.8 µs) per propagation and at least 544 bytes of unused task stack. The standalone estimator has nine host tests. |
-| Flight control and recovery | The control return frame, PID, checkpointing, watchdog fault injection, and bootloader remain planned. |
+| Cold handoff | CubeProgrammer verified both ELFs. After reset, SWD traced the bootloader reset handler, the app reset handler with MSP `0x20020000`, and the FreeRTOS heartbeat task. Live VTOR read back `0x08008000`. |
+| Partitioned app, 200 Hz | SWD showed the sequence-42 fixture and all 400 synthetic yaw samples used, zero skipped or rejected, and final sequence 442. Measured relative yaw was 1.99499964 rad against 1.995 rad expected. UART/DMA error counts, link retries, and the RTOS fault reason were zero in this run. |
+| Live console | A separate run with the console enabled showed 401 valid frames used, one deliberately malformed frame counted as invalid, and final relative yaw of 114.3°. After the sender stopped, the console showed `stale`. |
+| USART1 loopback and optional telemetry | Earlier bench builds echoed 513-byte and 16,384-byte transfers byte for byte. The telemetry build returned 1,600 of 1,600 estimates over eight seconds. A separate run verified telemetry resumption across three hardware resets while the sender kept streaming. |
+| UART fault recovery | Fresh telemetry resumed after an injected framing error. Four closely spaced faults triggered three restart attempts and then link shutdown. |
+| Estimator timing and host tests | Earlier Debug runs recorded up to 2,191 DWT cycles (22.8 µs at 96 MHz) per propagation and at least 544 bytes of unused estimator stack. All 16 host tests passed: four parser, nine estimator, and three telemetry tests. |
+
+## Boot and memory layout
+
+| Region | Address range (inclusive) | Size |
+| --- | --- | ---: |
+| Bootloader flash, sectors 0–1 | `0x08000000–0x08007FFF` | 32 KiB |
+| Application flash, sectors 2–7 | `0x08008000–0x0807FFFF` | 480 KiB |
+| Shared checkpoint reservation in SRAM1 | `0x20000000–0x200003FF` | 1 KiB |
+| Ordinary working SRAM | `0x20000400–0x2001FFFF` | 127 KiB |
+
+Both images place the checkpoint reservation in a `NOLOAD` section outside the startup data copy and BSS clear. Both start with the stack pointer at `0x20020000`. The current firmware reserves the space for future recovery records. [Bootloader linker script](bootloader/STM32F446RETX_FLASH.ld) · [Flight app linker script](flight-app/STM32F446RETX_FLASH.ld)
+
+Before HAL initialization, the bootloader reads the app’s first two vector words. It checks that the initial stack pointer is 8-byte aligned and within the working stack range, and that the reset vector has the Thumb bit set and points into app flash. Invalid vectors leave the MCU in the bootloader until reset. On a valid pair, it masks interrupts, stops SysTick, disables and clears external interrupts, clears pending SysTick and PendSV, sets VTOR, loads MSP, reenables interrupts, and branches to the app reset handler. The partitioned app also selects its relocated vector table during startup. [Handoff implementation](bootloader/Core/Src/main.c)
 
 ## HIL sensor protocol v1
 
@@ -99,9 +95,9 @@ The `attitude` task owns the estimator in the default HIL build. It polls the la
 
 Each bench segment starts at identity with zero gyro bias. The first usable sample after startup, a stale period, or a sensor-time gap greater than 25 ms primes a new segment. The quaternion represents rotation relative to that segment's starting attitude. The live simulator starts in flight, so the task leaves absolute initialization and bias calibration for later. Its separate reference log begins with a stationary segment for offline bias calibration, then covers yaw, roll, and horizontal acceleration.
 
-## Planned bootloader and warm recovery
+## Planned watchdog recovery
 
-The flight task will write and commit a checkpoint late in each control iteration, alternating between two slots in a fixed `.noinit` region of SRAM1. Each checkpoint holds the attitude quaternion, gyro bias, arming state, GPS lock validity, sequence ID, sentinel, and CRC. DMA buffers sit outside the retained region.
+The flight task will write and commit a checkpoint late in each control iteration, alternating between two slots in a fixed `.noinit` region of SRAM1. Proposed checkpoint fields include the attitude quaternion, gyro bias, arming state, GPS lock validity, sequence ID, sentinel, and CRC. DMA buffers sit outside the retained region.
 
 | Reset path | Planned behavior |
 | --- | --- |
@@ -109,9 +105,9 @@ The flight task will write and commit a checkpoint late in each control iteratio
 | Watchdog warm start | Distinguish IWDG and WWDG resets and evaluate them separately. Select the newest intact checkpoint. Bring up USART1/DMA, obtain a fresh sample, and use a conservative age bound and sensor observations to accept, correct, or reject the saved attitude. Check gyro bias separately. |
 | Warm fallback | If the saved attitude is unusable, attempt reinitialization from usable accelerometer and magnetometer measurements. Reuse saved gyro bias only if it passes its own checks. |
 
-The warm handoff will set the application vector table and stack pointer, then jump to a warm entry point that starts fresh FreeRTOS tasks. The build order is **flight application and HIL**, then **application-level warm recovery**, then **bootloader integration and final timing measurements**.
+The warm handoff will set the application vector table and stack pointer, then jump to a warm entry point that starts fresh FreeRTOS tasks. The existing cold handoff provides the comparison baseline. The checkpoint format, reset-cause handoff, and separate IWDG and WWDG age bounds still need to be agreed.
 
-Two CRCs protect separate data:
+The sensor CRC is implemented. The checkpoint CRC belongs to the proposed recovery design.
 
 | CRC | Writer | Reader |
 | --- | --- | --- |
@@ -146,24 +142,50 @@ cc -std=c11 -Wall -Wextra -Werror -pedantic -O2 \
 
 The parser suite runs four tests using Python-generated frames. The estimator prints `9 attitude estimator tests passed` after checking quaternion propagation, bias subtraction, timestamp handling, stationary heading and tilt, and rejection of unusable sensor vectors.
 
-### Nucleo bench
+### Build and flash the two images
 
-1. In STM32CubeIDE, use **File → Import → Existing Projects into Workspace** and select [`flight-app/`](flight-app/). Build **Debug** with CubeIDE's bundled GNU Tools for STM32. Open [`flight-app.ioc`](flight-app/flight-app.ioc) to inspect or regenerate the CubeMX configuration.
-2. Connect the Nucleo over ST-LINK USB and run or debug to flash it. Resume execution if the debugger stops at `main()`.
-3. Connect a **3.3 V logic** USB-to-UART adapter. Wire **TXD → D2 (PA10)**, **RXD → D8 (PA9)**, and **GND → GND**. Leave VCC disconnected with the Nucleo powered through ST-LINK.
+1. Import the sibling `bootloader` and `flight-app` projects into STM32CubeIDE as existing projects. Their CubeMX configurations are [bootloader.ioc](bootloader/bootloader.ioc) and [flight-app.ioc](flight-app/flight-app.ioc).
+2. Under **Build Configurations → Set Active**, select **Debug** for both projects. Build each project with the bundled GNU Tools for STM32.
+3. Connect the Nucleo over ST-LINK USB. In STM32CubeProgrammer, connect via SWD and download the following ELFs in order. Enable verification and use sector erase. A full-chip erase during the second download would remove the bootloader.
+4. Reset the board after both downloads verify. On subsequent application updates, program just the flight-app ELF with sector erase.
 
-On Linux, find the ports with `ls -l /dev/serial/by-id/`. Open each in a separate terminal, substituting the device names on your machine:
+| Order | ELF relative to repository root | Flash base |
+| --- | --- | --- |
+| 1 | `bootloader/Debug/bootloader.elf` | `0x08000000` |
+| 2 | `flight-app/Debug/flight-app.elf` | `0x08008000` |
 
-```sh
-picocom -b 115200 /dev/ttyACM0  # ST-LINK debug console
-picocom -b 921600 /dev/ttyUSB0  # External adapter
+Both flight-app configurations, **Debug** and **Release**, link at `0x08008000`. Clean and rebuild before flashing if a local ELF predates this layout. Check that CubeProgrammer reports address `0x08008000` for the app before downloading.
+
+### Watch the live console
+
+Connect a **3.3 V logic** FTDI adapter for USART1: TXD → D2 (PA10), RXD → D8 (PA9), and GND → GND. Leave FTDI VCC disconnected when powering via ST-LINK. USART2 uses the ST-LINK virtual COM port. Use `ls -l /dev/serial/by-id/` to identify both devices and substitute the local paths below.
+
+1. In one terminal, open the USART2 console at 115200 baud:
+
+   ```sh
+   picocom -b 115200 /dev/ttyACM0
+   ```
+
+2. From the repository root in a second terminal, let the sender open the FTDI port at 921600 baud:
+
+   ```sh
+   python3 tools/send_hil_sensor.py /dev/ttyUSB0 --bench
+   ```
+
+3. When the sender says FTDI is open, press **RESET**. USART2 prints `flight-app boot`, then `waiting`. LD2 blinks once per second. Press **Enter** in the sender terminal to send the stationary fixture. Look for `parsed=1`, `seq=42`, and `t=0.210000s`.
+4. Press **Enter** again to stream synthetic yaw at 1 rad/s. The console shows `tracking` and changing relative yaw. Press **Ctrl+C** in the sender terminal to stop. After 25 ms without a usable advance, the estimator marks the last sample `stale`; the next console update shows it. Exit Picocom with **Ctrl+A**, then **Ctrl+X**.
+
+The console refreshes about four times per second while the sensor link runs at 200 Hz. This line was captured on the board during the malformed-frame test:
+
+```text
+RX bytes=5281 parsed=91 invalid=1 | tracking used=91 skipped=0 rejected=0 | seq=132 t=0.660000s gyro(rad/s)=[0 0 1] accel(m/s2)=[0 0 -9.81] mag(uT)=[19.9 -9.47 44] | relative R/P/Y(deg)=[0.0 0.0 25.5]
 ```
 
-Open the USART2 port before pressing **RESET**. Expect `flight-app boot` on ST-LINK and one full LD2 blink cycle per second. The default firmware receives binary HIL frames on USART1. The transport publishes the latest complete sample through `HilLink_GetLatestSensor` for a task to read and check for freshness.
+`parsed` and `invalid` count valid and malformed frames at the parser. `used`, `skipped`, and `rejected` are estimator counters. The sequence, sensor timestamp, three decoded vectors, and relative roll/pitch/yaw describe the last sample used by the estimator. An isolated fixture can already show `stale` by the next console refresh. A link fault that invalidates a previously observed sample can show `link lost`.
 
-In the normal HIL build, USART2 prints a live summary four times per second. Open only the ST-LINK console in Picocom. In a second terminal run `python3 tools/send_hil_sensor.py /dev/ttyUSB0 --stream`. Each summary shows cumulative RX bytes, valid and invalid frame counts, estimator state, and the decoded values and relative roll/pitch/yaw for the last used sample. Ctrl+C stops the sender. Reset the board when restarting a sender whose sequence and timestamp return to the beginning.
+### Optional USART1 loopback
 
-Define `HIL_LINK_LOOPBACK=1` in the CubeIDE C compiler's preprocessor settings and rebuild for the echo bench test. This build echoes bytes on USART1. In the adapter terminal, type `hello` with local echo off and expect it back once. Exit both Picocom sessions with **Ctrl+A**, then **Ctrl+X**.
+Enable `HIL_LINK_LOOPBACK=1` in the active app configuration and rebuild for an echo-only bench session. USART1 echoes input bytes; the startup test greeting has been removed. Close any serial terminals on both ports before running the checker.
 
 For the DMA wrap test, run the following command with the loopback build already running. Substitute the port paths from `/dev/serial/by-id/` as needed.
 
@@ -181,15 +203,7 @@ Inspect `hil_link_debug` over SWD for UART error counts, ring overruns, restart 
 
 ### Binary receive and estimator bench test
 
-Flash the default HIL build and leave USART2 open for diagnostics. Close any terminal on the FTDI port and run the bench sender from the repository root:
-
-```sh
-python3 tools/send_hil_sensor.py /dev/ttyUSB0 --bench
-```
-
-The sender keeps FTDI open for the whole test. After it opens the port, reset the Nucleo and wait for the USART2 boot banner before pressing Enter to send the fixture. In a bench run that opened FTDI after startup, USART1 reported a UART/DMA fault. Opening FTDI before reset resolved it.
-
-Inspect `latest_sensor_valid` and `latest_sensor` over SWD. Expect a valid sample with sequence 42, time 210000 µs, and the gyro, accel and mag vectors listed in the protocol section. You can halt briefly after this one-shot transmission to inspect the sample. Resume the MCU before pressing Enter again to start the stream.
+For debugger inspection, follow the [live console procedure](#watch-the-live-console) with the normal partitioned HIL build. After the fixture, inspect `latest_sensor_valid` and `latest_sensor` over SWD. Expect sequence 42, timestamp 210000 µs, and the vectors in the protocol example. If you halt the MCU to inspect it, resume before pressing Enter to stream.
 
 The stream starts at sequence 43, advances sensor time by 5000 µs per sequence, and sends a level yaw at 1 rad/s. Observe `latest_sensor` and `attitude_debug` with a running SWD watch. Keep the sender running while pressing Nucleo RESET. Check that the USART2 boot banner reappears, that no USART1 HIL fault follows, and that both the receiver sequence and timestamp advance past their pre-reset values. If the watch reads during an update, resample until the sequence and timestamp agree.
 
@@ -197,7 +211,7 @@ Within each uninterrupted segment, expect `attitude_debug.status` to be `ATTITUD
 
 ### Bidirectional HIL bench test
 
-Set `HIL_LINK_BENCH_TELEMETRY=1` in the CubeIDE Debug C preprocessor settings and flash the build. Use a single FTDI adapter connected to both USART1 pins and leave USART2 open for diagnostics. Run the checker and reset the MCU after it opens FTDI.
+Enable `HIL_LINK_BENCH_TELEMETRY=1` in the active app configuration with loopback disabled, rebuild, and flash the corresponding ELF. Use a single FTDI adapter connected to both USART1 pins and leave USART2 open for diagnostics. Run the checker and reset the MCU after it opens FTDI.
 
 ```sh
 python3 tools/check_hil_telemetry.py /dev/ttyUSB0
