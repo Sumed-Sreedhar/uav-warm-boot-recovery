@@ -2,7 +2,7 @@
 
 **Board status · December 4, 2026.** The NUCLEO-F446RE boots through a custom bootloader into a FreeRTOS flight application. A laptop sends synthetic sensor packets at 200 Hz. The STM32 validates them, estimates relative attitude, and shows the decoded readings and estimated roll, pitch, and yaw on the ST-LINK serial console. To reproduce the hardware demonstration, see [Build and flash](#build-and-flash-the-two-images) and [Watch the live console](#watch-the-live-console).
 
-The research question is how quickly a flight computer can resume valid control after a watchdog reset while the simulated aircraft keeps moving. The current bench establishes the cold-start baseline. Live simulator integration, comparison against attitude ground truth, PID and actuator output, and watchdog checkpoint recovery are the remaining stages.
+The research question is how quickly a flight computer can resume valid control after a watchdog reset while the simulated aircraft keeps moving. The current bench establishes the cold-start baseline. The flashed control build supports Phoenix motor replies. Hardware closed-loop validation, ground-truth comparisons and watchdog experiments remain pending. The application-level software-reset experiment below has been built offline.
 
 ## Running system
 
@@ -81,7 +81,7 @@ The 58-byte wire frame for this sample, including the final delimiter, is:
 
 The stationary accelerometer reads negative Z because it measures upward specific force. The simulator's reference magnetic field is `[22, 0, 44] µT` in North-East-Down (NED), rotated into the body frame. Use timestamp differences for propagation. The live simulator currently timestamps sequence zero at 5000 µs, while its offline reference log starts at zero.
 
-The proposed control return frame carries the source sensor sequence, estimated quaternion, boot path, and a flag indicating whether the MCU is producing control output. Motor command fields, order, units, and fault and boot-path IDs are open. The proposed reset behavior is to hold the last valid motor command consistently across recovery tests. The command applied before the first valid output still needs agreement.
+The control-mode wire format and Phoenix hold behavior are described in the closed-loop baseline and recovery sections below.
 
 ## Attitude estimator
 
@@ -97,7 +97,7 @@ Each bench segment starts at identity with zero gyro bias. The first usable samp
 
 ## Planned watchdog recovery
 
-The flight task will write and commit a checkpoint late in each control iteration, alternating between two slots in a fixed `.noinit` region of SRAM1. Proposed checkpoint fields include the attitude quaternion, gyro bias, arming state, GPS lock validity, sequence ID, sentinel, and CRC. DMA buffers sit outside the retained region.
+The application-level software-reset trial uses two committed SRAM slots. The watchdog experiments below remain planned.
 
 | Reset path | Planned behavior |
 | --- | --- |
@@ -105,9 +105,9 @@ The flight task will write and commit a checkpoint late in each control iteratio
 | Watchdog warm start | Distinguish IWDG and WWDG resets and evaluate them separately. Select the newest intact checkpoint. Bring up USART1/DMA, obtain a fresh sample, and use a conservative age bound and sensor observations to accept, correct, or reject the saved attitude. Check gyro bias separately. |
 | Warm fallback | If the saved attitude is unusable, attempt reinitialization from usable accelerometer and magnetometer measurements. Reuse saved gyro bias only if it passes its own checks. |
 
-The warm handoff will set the application vector table and stack pointer, then jump to a warm entry point that starts fresh FreeRTOS tasks. The existing cold handoff provides the comparison baseline. The checkpoint format, reset-cause handoff, and separate IWDG and WWDG age bounds still need to be agreed.
+The current experiment follows normal bootloader handoff and application startup. A dedicated warm entry is deferred until reset-to-command measurements justify it.
 
-The sensor CRC is implemented. The checkpoint CRC belongs to the proposed recovery design.
+The sensor CRC is implemented. The application also verifies a CRC for each candidate checkpoint.
 
 | CRC | Writer | Reader |
 | --- | --- | --- |
@@ -250,7 +250,7 @@ Commands are normalized thrust in **FR, RL, FL, RR** order. The type `2`
 return frame is 48 bytes on the wire. Its decoded header is version 1,
 type 2, and little-endian payload length 38. The payload is
 `<I4f4fBB`: source sensor sequence, four motor commands, scalar-first
-body-to-NED quaternion, boot path `0` (NONE), and flags `1` (control active).
+body-to-NED quaternion, boot path, and flags. The original baseline sent path 0 and flags 1. The recovery firmware uses the path and epoch fields described below.
 A little-endian CRC-32 covers the header and payload. COBS and the trailing
 zero use the same convention as the sensor stream.
 
@@ -261,3 +261,46 @@ cc -std=c11 -Wall -Wextra -Werror -pedantic -O2 -Iflight-app/Core/Inc \
   tests/hil_control_test.c flight-app/Core/Src/hil_control.c -lm -o /tmp/warmboot-control-test
 /tmp/warmboot-control-test
 ```
+
+### Application-level warm recovery (Phoenix hover experiment)
+
+The recovery build retains two versioned CRC-32 checkpoints in the reserved SRAM.
+After a software reset it checks the newest committed record and the first live
+sample. A full restore requires a finite unit-length quaternion (1% tolerance),
+finite bias within 0.1 rad/s per axis, ten consecutive quiet samples before reset
+and a quiet first sample afterwards (bias-corrected rate magnitude below 0.2 rad/s).
+At 200 Hz the source sequence and clock must advance consistently (100 µs tolerance)
+within 250 ms. Keep the **same Phoenix run** alive and verify the hover against
+simulator truth. HIL v1 has no run ID and cannot prove continuity across two
+overlapping runs. The experiment uses the configured Phoenix gyro bias. Control
+restarts with zero rate integral and zero integration time on the first warm reply.
+
+Cold starts within the original five-sample Phoenix start window retain the level,
+north-facing seed. Later cold starts and failed restores send inactive type 2
+replies. Phoenix must apply motors only when flags bit 0 is set. Bits 1–7 carry the
+boot epoch modulo 128. Path 1 means COLD, 2 means WARM_FULL. USART2 reports raw
+RCC flags, the selected checkpoint slot and source sequence, and the decision.
+Power resets and pin-only resets start cold. No watchdog is enabled for this trial.
+
+The CubeIDE Debug and Release builds enable `HIL_FAULT_INJECTION=1` for
+Phoenix HIL fault trials. On an active
+stream send one CRC-valid v1 type 3 frame with payload `<BH>` (fault ID, zero delay).
+ID 5 resets after the next active checkpoint, ID 4 clears the records at the
+same point and resets, and ID 3 resets before publishing the next commit marker.
+Set `HIL_FAULT_INJECTION=0` in CubeIDE to disable the commands. Use the same binary for all three trials.
+
+Keep the original flashed baseline until the 60 s two-laptop capture is recorded.
+For every reset trial capture NRST, USART1 RX and TX together. Verify that NRST
+provides the reset-release edge on the chosen setup. Match the first complete
+active reply from the new boot to an RX frame sent after that edge. Report the
+elapsed time, peak tilt and altitude loss over a fixed observation window.
+Record an inhibited cold run with its window length and no recovery time.
+
+### Bootloader recovery handoff
+
+Build the sibling bootloader and flight-app projects with the shared headers in
+the adjacent `shared/` directory. The bootloader checks the RCC flags and both
+retained slots before jumping to the normal app reset vector. It publishes the
+candidate slot and flags at 0x200003F0. The app consumes this handoff once and
+checks the slot and fresh sensor sample before enabling warm control. Use the
+matching pair for recovery trials. A missing handoff gives a cold start.

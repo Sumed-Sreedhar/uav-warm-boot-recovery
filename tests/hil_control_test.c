@@ -48,6 +48,7 @@ static void check_phoenix_frame(void)
 {
   const HilActuator actuator = {
     .source_sample_seq = 0x01020304U,
+    .flags = 1,
     .motors = {0.125f, 0.25f, 0.5f, 1.0f},
     .q_body_to_ned = {0.5f, -0.5f, 0.5f, -0.5f},
   };
